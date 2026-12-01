@@ -1,4 +1,4 @@
-// createServer(): the McpServer with its instructions and the 15 tools. Registration and result
+// createServer(): the McpServer with its instructions and the 21 tools. Registration and result
 // shaping live here; the Lua behind each tool lives in lua.ts; talking to the bridge lives in
 // protocol.ts. Handlers never throw: every failure is an isError result that names the next step.
 import * as fsp from 'node:fs/promises';
@@ -12,6 +12,15 @@ import type { DocsIndex } from './docsSearch.js';
 import type { Logger } from './log.js';
 import {
   addMarkerSnippet,
+  appendClipsSnippet,
+  CLIP_COLORS,
+  createTimelineSnippet,
+  deleteItemsSnippet,
+  importMediaSnippet,
+  ITEM_BOOL_PROPS,
+  ITEM_NUMBER_PROPS,
+  saveProjectSnippet,
+  setItemSnippet,
   deleteMarkersSnippet,
   listClipsSnippet,
   listProjectsSnippet,
@@ -30,7 +39,7 @@ import type { Envelope } from './prefs.js';
 import { BridgeError, START_INSTRUCTION, type Bridge } from './protocol.js';
 
 export const SERVER_NAME = 'davinci-resolve-lua-mcp';
-export const SERVER_VERSION = '0.2.0';
+export const SERVER_VERSION = '0.3.0';
 
 export const TOOL_NAMES = [
   'resolve_status',
@@ -48,18 +57,24 @@ export const TOOL_NAMES = [
   'get_render_status',
   'stop_bridge',
   'scripting_api_docs',
+  'import_media',
+  'create_timeline',
+  'append_clips',
+  'set_timeline_item',
+  'delete_timeline_items',
+  'save_project',
 ] as const;
 export type ToolName = (typeof TOOL_NAMES)[number];
 
 export const INSTRUCTIONS = `These tools control DaVinci Resolve 21.1 (free edition) on this computer through a Lua script that runs inside Resolve (the "bridge"). The bridge must be running: when a tool answers "bridge not running", the user has to open a project in Resolve and click Workspace > Scripts > resolve_mcp_bridge (Resolve's Console shows nothing; that is expected), then the call can be retried. resolve_status reports whether the bridge is alive and why not.
 
-Prefer the purpose-built tools; use run_lua for anything they do not cover. Before writing Lua, look the method up with scripting_api_docs, and avoid the deprecated forms Blackmagic's shipped examples still use (GetSetting/SetSetting, GetItemsInTrack, index-based render-job calls, single-argument GetClipProperty).
+Prefer the purpose-built tools; use run_lua for anything they do not cover. A typical edit: import_media (returns clip unique ids), create_timeline (empty or from those ids), append_clips (source in/out frames, track, record position), get_timeline_items for the item ids, set_timeline_item for transform, crop, opacity, volume, fades, colour and enabled state, delete_timeline_items to remove items, then save_project and render_current_timeline. Frames given to these tools (record_frame, markers) count from the timeline start; source frames count from the clip's first frame. Before writing Lua, look the method up with scripting_api_docs, and avoid the deprecated forms Blackmagic's shipped examples still use (GetSetting/SetSetting, GetItemsInTrack, index-based render-job calls, single-argument GetClipProperty).
 
 Lua in run_lua runs inside Resolve with the live \`resolve\` global (\`fusion\` too): call methods with a colon (project:GetName()), read constants with a dot (resolve.EXPORT_AAF), treat API lists as 1-based tables (#list, for i = 1, #list) and dicts as keyed tables (GetMarkers() is keyed by frame number), use lowercase page names for OpenPage, and \`return\` a value to get it back as JSON. print output is invisible in Resolve but is captured in the result's prints.
 
 Long synchronous API calls (RenderWithQuickExport, TranscribeAudio, Export, ArchiveProject, LoadProject on an unsaved project) block the bridge until they finish, and the bridge cannot answer Resolve's modal dialogs: start renders with render_current_timeline and poll get_render_status instead of waiting inside run_lua.
 
-Destructive tools (delete_markers) require confirm=true; pass it only after the user has agreed. Results are capped (64 KB of JSON by default); list tools paginate with offset and limit, and a truncated run_lua result says so.`;
+Destructive tools (delete_markers, delete_timeline_items) require confirm=true; pass it only after the user has agreed. Results are capped (64 KB of JSON by default); list tools paginate with offset and limit, and a truncated run_lua result says so.`;
 
 export type ToolResult = CallToolResult;
 
@@ -628,5 +643,195 @@ export function createServer(deps: ServerDeps): McpServer {
       }),
   );
 
+  // ---- editing tools (fork additions) ---------------------------------------------------------
+
+  const binPathSchema = z.string().max(2000).default('/').describe('Media Pool bin path from the root, segments separated by "/", e.g. "/" or "/Footage/Day 1". Bin names are matched exactly.');
+  const createBinsSchema = z.boolean().default(false).describe('Create missing bins along bin_path (default false: an unknown bin is an error that lists the bins that exist).');
+  const uniqueIdSchema = z.string().min(1).max(200);
+
+  // 16. import_media ----------------------------------------------------------------------------
+  server.registerTool(
+    'import_media',
+    {
+      title: 'Import media',
+      description:
+        'Imports files or folders from this computer into a Media Pool bin (default the root bin, optionally creating missing bins) and returns the new clips with their unique ids, paths, durations, fps and frame counts. Paths must be absolute ("~" is expanded) and must exist; the server checks them before Resolve sees them. The previously selected bin is restored afterwards. Writes to the project; it does not save it.',
+      inputSchema: z.object({
+        paths: z.array(z.string().min(1).max(4000)).min(1).max(200).describe('Absolute file or folder paths to import, 1..200.'),
+        bin_path: binPathSchema,
+        create_bins: createBinsSchema,
+      }),
+      outputSchema: z.looseObject({ bin_path: z.string(), imported: z.number(), clips: z.array(anyRecord) }),
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    },
+    async ({ paths, bin_path, create_bins }) =>
+      guard('import_media', async () => {
+        const segments = splitBinPath(bin_path);
+        if (segments === null) return fail(`bin_path ${JSON.stringify(bin_path)} has an empty segment; use "/" between bin names, e.g. "/Footage/Day 1"`);
+        const resolved: string[] = [];
+        const problems: string[] = [];
+        for (const p of paths) {
+          const abs = expandHome(p.trim(), config.home, config.platform);
+          if (!path.isAbsolute(abs)) {
+            problems.push(`not an absolute path: ${p}`);
+            continue;
+          }
+          try {
+            await fsp.stat(abs);
+            resolved.push(abs);
+          } catch {
+            problems.push(`does not exist: ${abs}`);
+          }
+        }
+        if (problems.length > 0) return fail(`nothing was imported: ${problems.length} path(s) are unusable`, { problems });
+        const r = await runSnippet(importMediaSnippet(resolved, segments, create_bins), Math.max(defaultTimeoutMs, 60_000));
+        if ('result' in r) return r.result;
+        return ok({ ...r.data, clips: asList(r.data['clips']), created_bins: asList(r.data['created_bins']) });
+      }),
+  );
+
+  // 17. create_timeline -------------------------------------------------------------------------
+  server.registerTool(
+    'create_timeline',
+    {
+      title: 'Create timeline',
+      description:
+        'Creates a new timeline with a unique name, empty or built from Media Pool clips given by unique id in order, places it in a bin (default the root bin), makes it the current timeline and returns its id, frame range and track counts. Fails when the name is taken or an id is unknown. Writes to the project; it does not save it.',
+      inputSchema: z.object({
+        name: z.string().min(1).max(500).describe('Name of the new timeline; must not exist yet.'),
+        clip_ids: z.array(uniqueIdSchema).max(500).default([]).describe('Media Pool clip unique ids to lay down in order (from import_media or list_media_pool_clips); empty for an empty timeline.'),
+        bin_path: binPathSchema,
+        create_bins: createBinsSchema,
+      }),
+      outputSchema: z.looseObject({ name: z.string(), unique_id: z.string().optional(), start_frame: z.number().optional(), end_frame: z.number().optional() }),
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    },
+    async ({ name, clip_ids, bin_path, create_bins }) =>
+      guard('create_timeline', async () => {
+        const segments = splitBinPath(bin_path);
+        if (segments === null) return fail(`bin_path ${JSON.stringify(bin_path)} has an empty segment; use "/" between bin names, e.g. "/Timelines"`);
+        const r = await runSnippet(createTimelineSnippet(name, clip_ids, segments, create_bins), Math.max(defaultTimeoutMs, 60_000));
+        if ('result' in r) return r.result;
+        return ok({ ...r.data, created_bins: asList(r.data['created_bins']) });
+      }),
+  );
+
+  // 18. append_clips ----------------------------------------------------------------------------
+  server.registerTool(
+    'append_clips',
+    {
+      title: 'Append clips to timeline',
+      description:
+        'Appends Media Pool clips (by unique id) to the current timeline, each optionally trimmed to a source frame range, placed on a given track, at a record frame counted from the timeline start, and as video only, audio only or both. Without record_frame a clip goes to the end of the timeline. Returns the created timeline items with unique ids and positions. Resolve places a clip at a record frame most reliably when start_frame, end_frame and track_index are given too. Writes to the project; it does not save it.',
+      inputSchema: z.object({
+        clips: z
+          .array(
+            z.object({
+              clip_id: uniqueIdSchema.describe('Media Pool clip unique id.'),
+              start_frame: z.int().min(0).max(1_000_000_000).optional().describe('First source frame to use (0 = the first frame of the clip).'),
+              end_frame: z.int().min(0).max(1_000_000_000).optional().describe('Last source frame to use.'),
+              track_index: z.int().min(1).max(100).optional().describe('Destination track, 1-based (V1/A1 = 1). The track must exist.'),
+              record_frame: z.int().min(0).max(1_000_000_000).optional().describe('Timeline position counted from the timeline start (0 = first frame).'),
+              media: z.enum(['both', 'video', 'audio']).default('both').describe('Append video and audio, video only, or audio only.'),
+            }),
+          )
+          .min(1)
+          .max(200)
+          .describe('Clips in the order to append, 1..200.'),
+      }),
+      outputSchema: z.looseObject({ timeline: z.string(), appended: z.number(), items: z.array(anyRecord) }),
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    },
+    async ({ clips }) =>
+      guard('append_clips', async () => {
+        const bad = clips.findIndex((c) => c.start_frame !== undefined && c.end_frame !== undefined && c.end_frame < c.start_frame);
+        if (bad >= 0) return fail(`clips[${bad}]: end_frame is before start_frame`);
+        const r = await runSnippet(appendClipsSnippet(clips), Math.max(defaultTimeoutMs, 60_000));
+        if ('result' in r) return r.result;
+        return ok({ ...r.data, items: asList(r.data['items']) });
+      }),
+  );
+
+  // 19. set_timeline_item -----------------------------------------------------------------------
+  const propShape: Record<string, z.ZodType> = {};
+  for (const k of ITEM_NUMBER_PROPS) propShape[k] = z.number().min(-100_000).max(100_000).optional();
+  for (const k of ITEM_BOOL_PROPS) propShape[k] = z.boolean().optional();
+  server.registerTool(
+    'set_timeline_item',
+    {
+      title: 'Change a timeline item',
+      description:
+        'Changes one item on the current timeline, found by unique id (from get_timeline_items or append_clips): Inspector properties (Pan, Tilt, ZoomX, ZoomY, ZoomGang, RotationAngle, AnchorPointX/Y, Pitch, Yaw, FlipX/Y, Crop*, Opacity, Distortion, AudioVolume in dB, AudioPan, and the section enable switches), its name, clip colour (or None to clear), enabled state, and video/audio fade-in and fade-out lengths in frames. Returns the values Resolve reports afterwards; a rejected change is an error that lists what was and was not applied. Writes to the project; it does not save it.',
+      inputSchema: z.object({
+        item_id: uniqueIdSchema.describe('Timeline item unique id.'),
+        properties: z.strictObject(propShape).optional().describe('Inspector properties to set; ZoomX 1.0 is 100 %, Opacity 0..100, AudioVolume in dB (-100..30).'),
+        name: z.string().max(500).optional().describe('New item name.'),
+        clip_color: z.enum([...CLIP_COLORS, 'None']).optional().describe('Clip colour, or None to clear it.'),
+        enabled: z.boolean().optional().describe('Enable or disable the item.'),
+        fade_in: z.int().min(0).max(100_000).optional().describe('Fade-in length in frames.'),
+        fade_out: z.int().min(0).max(100_000).optional().describe('Fade-out length in frames.'),
+      }),
+      outputSchema: z.looseObject({ item_id: z.string(), applied: anyRecord }),
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    async ({ item_id, properties, name, clip_color, enabled, fade_in, fade_out }) =>
+      guard('set_timeline_item', async () => {
+        const props = Object.fromEntries(Object.entries(properties ?? {}).filter(([, v]) => v !== undefined));
+        if (Object.keys(props).length === 0 && name === undefined && clip_color === undefined && enabled === undefined && fade_in === undefined && fade_out === undefined) {
+          return fail('nothing to change: pass properties, name, clip_color, enabled, fade_in or fade_out');
+        }
+        const r = await runSnippet(setItemSnippet(item_id, { properties: props, name, clip_color, enabled, fade_in, fade_out }));
+        if ('result' in r) return r.result;
+        return ok({ ...r.data, applied: isRecord(r.data['applied']) ? r.data['applied'] : {} });
+      }),
+  );
+
+  // 20. delete_timeline_items -------------------------------------------------------------------
+  server.registerTool(
+    'delete_timeline_items',
+    {
+      title: 'Delete timeline items',
+      description:
+        'Removes items from the current timeline by unique id, optionally as a ripple delete that closes the gaps. The Media Pool clips stay. Destructive and not undoable through this server: it refuses unless confirm is true, and deletes nothing when any id is unknown.',
+      inputSchema: z.object({
+        item_ids: z.array(uniqueIdSchema).min(1).max(500).describe('Timeline item unique ids (from get_timeline_items).'),
+        ripple: z.boolean().default(false).describe('Close the gaps the deleted items leave (ripple delete).'),
+        confirm: z.boolean().default(false).describe('Must be true; set it only after the user has agreed to the deletion.'),
+      }),
+      outputSchema: z.looseObject({ deleted: z.number(), ripple: z.boolean() }),
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+    },
+    async ({ item_ids, ripple, confirm }) =>
+      guard('delete_timeline_items', async () => {
+        if (!confirm) return fail(`refused: deleting ${item_ids.length} timeline item(s) needs confirm=true; ask the user, then call again with confirm=true`, { item_ids });
+        const r = await runSnippet(deleteItemsSnippet(item_ids, ripple));
+        return 'result' in r ? r.result : ok({ ...r.data, deleted_names: asList(r.data['deleted_names']) });
+      }),
+  );
+
+  // 21. save_project ----------------------------------------------------------------------------
+  server.registerTool(
+    'save_project',
+    {
+      title: 'Save project',
+      description: 'Saves the open project in Resolve and returns its name. It does not change the project otherwise.',
+      inputSchema: z.object({}),
+      outputSchema: z.looseObject({ name: z.string() }),
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    async () =>
+      guard('save_project', async () => {
+        const r = await runSnippet(saveProjectSnippet());
+        return 'result' in r ? r.result : ok(r.data);
+      }),
+  );
+
   return server;
+}
+
+/** "/Footage/Day 1" -> ["Footage", "Day 1"]; "/" -> []; null when a segment is empty. */
+export function splitBinPath(binPath: string): string[] | null {
+  const trimmed = binPath.trim().replace(/^\/+/, '').replace(/\/+$/, '');
+  const segments = trimmed === '' ? [] : trimmed.split('/');
+  return segments.some((s) => s === '') ? null : segments;
 }

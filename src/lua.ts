@@ -387,6 +387,319 @@ return { ok = true, job_id = job_id, status = st, rendering_in_progress = projec
 `;
 }
 
+// ---------------------------------------------------------------------------------------------
+// Editing snippets (fork additions): import, timeline creation, append, item properties, delete,
+// save. They share three helpers: bin lookup (optionally creating bins), clip lookup by unique id
+// across the whole Media Pool, and timeline-item lookup by unique id on the current timeline.
+
+export const CLIP_COLORS = [
+  'Orange', 'Apricot', 'Yellow', 'Lime', 'Olive', 'Green', 'Teal', 'Navy',
+  'Blue', 'Purple', 'Violet', 'Pink', 'Tan', 'Beige', 'Brown', 'Chocolate',
+] as const; // .pyi ClipColor
+export type ClipColor = (typeof CLIP_COLORS)[number];
+
+/** Numeric TimelineItemProperties keys the set tool accepts (.pyi TimelineItemProperties). */
+export const ITEM_NUMBER_PROPS = [
+  'Pan', 'Tilt', 'ZoomX', 'ZoomY', 'RotationAngle', 'AnchorPointX', 'AnchorPointY', 'Pitch', 'Yaw',
+  'CropLeft', 'CropRight', 'CropTop', 'CropBottom', 'CropSoftness', 'Opacity', 'Distortion',
+  'AudioVolume', 'AudioPan',
+] as const;
+/** Boolean TimelineItemProperties keys the set tool accepts. */
+export const ITEM_BOOL_PROPS = ['ZoomGang', 'FlipX', 'FlipY', 'CropRetain', 'TransformEnabled', 'CroppingEnabled', 'CompositeEnabled', 'AudioVolumeEnabled', 'AudioPanEnabled'] as const;
+export type ItemProps = Partial<Record<(typeof ITEM_NUMBER_PROPS)[number], number> & Record<(typeof ITEM_BOOL_PROPS)[number], boolean>>;
+
+/** A Lua number literal for a finite JS number (luaInt for integers). */
+export function luaNumber(x: number): string {
+  if (!Number.isFinite(x)) throw new Error(`luaNumber: not finite: ${String(x)}`);
+  return Number.isInteger(x) ? luaInt(x) : x.toString();
+}
+
+const MEDIA_POOL = `local mp = project:GetMediaPool()
+if not mp then return { ok = false, error = "GetMediaPool returned nil" } end
+`;
+
+const CLIP_SUMMARY = `local function clip_summary(c)
+  local p = c:GetClipProperty() or {}
+  return { name = p["Clip Name"] or c:GetName(), unique_id = c:GetUniqueId(), file_path = p["File Path"],
+    duration = p["Duration"], fps = n(p["FPS"]), frames = n(p["Frames"]), type = p["Type"], resolution = p["Resolution"] }
+end
+`;
+
+const ITEM_SUMMARY = `local function item_summary(it)
+  local tt, ti = nil, nil
+  local okt, a, b = pcall(function() return it:GetTrackTypeAndIndex() end)
+  if okt and type(a) == "table" then tt, ti = a[1], a[2] elseif okt then tt, ti = a, b end
+  local base = tl:GetStartFrame() or 0
+  return { name = it:GetName(), unique_id = it:GetUniqueId(), track_type = tt, track_index = ti,
+    start = it:GetStart(), ["end"] = it:GetEnd(), duration = it:GetDuration(),
+    record_frame = (it:GetStart() or base) - base, enabled = it:GetClipEnabled() }
+end
+`;
+
+/** find_bin(segments, create) -> folder, path, created | nil, error, available_bins. Needs `mp`. */
+const FIND_BIN = `local function find_bin(segments, create)
+  local folder = mp:GetRootFolder()
+  if not folder then return nil, "GetRootFolder returned nil" end
+  local path, created = "", {}
+  for s = 1, #segments do
+    local subs = folder:GetSubFolderList() or {}
+    local found, names = nil, {}
+    for i = 1, #subs do
+      local nm = subs[i]:GetName()
+      names[#names + 1] = nm
+      if nm == segments[s] and not found then found = subs[i] end
+    end
+    if not found then
+      if not create then return nil, "bin not found: " .. path .. "/" .. segments[s], names end
+      found = mp:AddSubFolder(folder, segments[s])
+      if not found then return nil, "AddSubFolder returned nil for " .. path .. "/" .. segments[s] end
+      created[#created + 1] = path .. "/" .. segments[s]
+    end
+    folder = found
+    path = path .. "/" .. segments[s]
+  end
+  return folder, (path == "" and "/" or path), created
+end
+`;
+
+/** find_clips(ids) -> map id -> MediaPoolItem, missing ids. Walks every bin (depth cap 32). Needs `mp`. */
+const FIND_CLIPS = `local function find_clips(ids)
+  local want, left = {}, 0
+  for i = 1, #ids do if want[ids[i]] == nil then want[ids[i]] = false; left = left + 1 end end
+  local function walk(folder, depth)
+    if left == 0 or depth > 32 or not folder then return end
+    local clips = folder:GetClipList() or {}
+    for i = 1, #clips do
+      local id = clips[i]:GetUniqueId()
+      if want[id] == false then want[id] = clips[i]; left = left - 1 end
+    end
+    local subs = folder:GetSubFolderList() or {}
+    for i = 1, #subs do walk(subs[i], depth + 1) end
+  end
+  walk(mp:GetRootFolder(), 0)
+  local missing = {}
+  for i = 1, #ids do if not want[ids[i]] then missing[#missing + 1] = ids[i] end end
+  return want, missing
+end
+`;
+
+/** find_items(ids) -> map id -> TimelineItem, missing ids, on the current timeline `tl`. */
+const FIND_ITEMS = `local function find_items(ids)
+  local want, left = {}, 0
+  for i = 1, #ids do if want[ids[i]] == nil then want[ids[i]] = false; left = left + 1 end end
+  local kinds = { "video", "audio", "subtitle" }
+  for k = 1, #kinds do
+    local count = tl:GetTrackCount(kinds[k]) or 0
+    for t = 1, count do
+      if left == 0 then break end
+      local items = tl:GetItemListInTrack(kinds[k], t) or {}
+      for i = 1, #items do
+        local id = items[i]:GetUniqueId()
+        if want[id] == false then want[id] = items[i]; left = left - 1 end
+      end
+    end
+  end
+  local missing = {}
+  for i = 1, #ids do if not want[ids[i]] then missing[#missing + 1] = ids[i] end end
+  return want, missing
+end
+`;
+
+export function importMediaSnippet(paths: readonly string[], binSegments: readonly string[], createBins: boolean): string {
+  return `${PRELUDE}${MEDIA_POOL}${FIND_BIN}${CLIP_SUMMARY}local paths = ${luaStringList(paths)}
+local prev = mp:GetCurrentFolder()
+local folder, bin_path, created = find_bin(${luaStringList(binSegments)}, ${luaBool(createBins)})
+if not folder then
+  if prev then mp:SetCurrentFolder(prev) end
+  return { ok = false, error = bin_path .. " (pass create_bins=true to create it)", available_bins = created }
+end
+if not mp:SetCurrentFolder(folder) then return { ok = false, error = "SetCurrentFolder returned false for " .. bin_path } end
+local infos = {}
+for i = 1, #paths do infos[i] = { FilePath = paths[i] } end
+local okc, items = pcall(function() return mp:ImportMedia(infos) end)
+if not okc or type(items) ~= "table" or #items == 0 then
+  -- Older builds take a plain list of path strings.
+  local okp, items2 = pcall(function() return mp:ImportMedia(paths) end)
+  items = (okp and type(items2) == "table") and items2 or {}
+end
+if prev then mp:SetCurrentFolder(prev) end
+if #items == 0 then
+  return { ok = false, error = "ImportMedia imported nothing: check that the files exist, are a format Resolve reads, and are not already in this bin", bin_path = bin_path, created_bins = created }
+end
+local out = {}
+for i = 1, #items do out[#out + 1] = clip_summary(items[i]) end
+return { ok = true, bin_path = bin_path, created_bins = created, requested = #paths, imported = #out, clips = out }
+`;
+}
+
+export function createTimelineSnippet(name: string, clipIds: readonly string[], binSegments: readonly string[], createBins: boolean): string {
+  return `${PRELUDE}${MEDIA_POOL}${FIND_BIN}${FIND_CLIPS}local name = ${luaString(name)}
+local clip_ids = ${luaStringList(clipIds)}
+local count = project:GetTimelineCount() or 0
+for i = 1, count do
+  local t = project:GetTimelineByIndex(i)
+  if t and t:GetName() == name then return { ok = false, error = "a timeline named " .. name .. " already exists; pick another name or call set_current_timeline" } end
+end
+local found, missing = find_clips(clip_ids)
+if #missing > 0 then return { ok = false, error = "unknown Media Pool clip id(s); use list_media_pool_clips or import_media for ids", missing_clip_ids = missing } end
+local prev = mp:GetCurrentFolder()
+local folder, bin_path, created = find_bin(${luaStringList(binSegments)}, ${luaBool(createBins)})
+if not folder then
+  if prev then mp:SetCurrentFolder(prev) end
+  return { ok = false, error = bin_path .. " (pass create_bins=true to create it)", available_bins = created }
+end
+mp:SetCurrentFolder(folder)
+local tl
+if #clip_ids == 0 then
+  tl = mp:CreateEmptyTimeline(name)
+else
+  local infos = {}
+  for i = 1, #clip_ids do infos[i] = { mediaPoolItem = found[clip_ids[i]] } end
+  tl = mp:CreateTimelineFromClips(name, infos)
+end
+if prev then mp:SetCurrentFolder(prev) end
+if not tl then return { ok = false, error = "Resolve did not create the timeline", bin_path = bin_path } end
+project:SetCurrentTimeline(tl)
+return { ok = true, name = tl:GetName(), unique_id = tl:GetUniqueId(), bin_path = bin_path, created_bins = created,
+  start_frame = tl:GetStartFrame(), end_frame = tl:GetEndFrame(), start_timecode = tl:GetStartTimecode(),
+  video_tracks = tl:GetTrackCount("video"), audio_tracks = tl:GetTrackCount("audio"), clip_count = #clip_ids }
+`;
+}
+
+export interface AppendEntry {
+  clip_id: string;
+  start_frame?: number | undefined;
+  end_frame?: number | undefined;
+  track_index?: number | undefined;
+  record_frame?: number | undefined;
+  media?: 'both' | 'video' | 'audio' | undefined;
+}
+
+export function appendClipsSnippet(entries: readonly AppendEntry[]): string {
+  const rows = entries.map((e) => {
+    const f = [`id = ${luaString(e.clip_id)}`];
+    if (e.start_frame !== undefined) f.push(`startFrame = ${luaInt(e.start_frame)}`);
+    if (e.end_frame !== undefined) f.push(`endFrame = ${luaInt(e.end_frame)}`);
+    if (e.track_index !== undefined) f.push(`trackIndex = ${luaInt(e.track_index)}`);
+    if (e.record_frame !== undefined) f.push(`recordFrame = ${luaInt(e.record_frame)}`);
+    if (e.media === 'video') f.push('mediaType = 1');
+    else if (e.media === 'audio') f.push('mediaType = 2');
+    return `  { ${f.join(', ')} },`;
+  });
+  return `${PRELUDE}${NEED_TIMELINE}${MEDIA_POOL}${FIND_CLIPS}${ITEM_SUMMARY}local entries = {
+${rows.join('\n')}
+}
+local ids = {}
+for i = 1, #entries do ids[i] = entries[i].id end
+local found, missing = find_clips(ids)
+if #missing > 0 then return { ok = false, error = "unknown Media Pool clip id(s); use list_media_pool_clips or import_media for ids", missing_clip_ids = missing } end
+local base = tl:GetStartFrame() or 0
+local infos = {}
+for i = 1, #entries do
+  local e = entries[i]
+  local info = { mediaPoolItem = found[e.id] }
+  if e.startFrame then info.startFrame = e.startFrame end
+  if e.endFrame then info.endFrame = e.endFrame end
+  if e.trackIndex then info.trackIndex = e.trackIndex end
+  if e.recordFrame then info.recordFrame = base + e.recordFrame end
+  if e.mediaType then info.mediaType = e.mediaType end
+  infos[i] = info
+end
+local items = mp:AppendToTimeline(infos) or {}
+if #items == 0 then
+  return { ok = false, error = "AppendToTimeline appended nothing: check the source frame range lies inside the clip, the track exists, and the record position is free" }
+end
+local out = {}
+for i = 1, #items do out[#out + 1] = item_summary(items[i]) end
+return { ok = true, timeline = tl:GetName(), requested = #entries, appended = #out, items = out, timeline_end_frame = tl:GetEndFrame() }
+`;
+}
+
+export interface ItemUpdate {
+  properties?: ItemProps | undefined;
+  name?: string | undefined;
+  clip_color?: ClipColor | 'None' | undefined;
+  enabled?: boolean | undefined;
+  fade_in?: number | undefined;
+  fade_out?: number | undefined;
+}
+
+export function setItemSnippet(itemId: string, u: ItemUpdate): string {
+  const props = Object.entries(u.properties ?? {}).filter(([, v]) => v !== undefined);
+  for (const [k] of props) {
+    if (!(ITEM_NUMBER_PROPS as readonly string[]).includes(k) && !(ITEM_BOOL_PROPS as readonly string[]).includes(k)) throw new Error(`setItemSnippet: unknown property ${k}`);
+  }
+  const propLines = props.map(([k, v]) => `  ${k} = ${typeof v === 'boolean' ? luaBool(v) : luaNumber(v as number)},`).join('\n');
+  const steps: string[] = [];
+  if (props.length > 0) {
+    steps.push(`local props = {
+${propLines}
+}
+-- pcall covers a build without SetProperties too (a missing method raises on API userdata).
+local okp, res = pcall(function() return it:SetProperties(props) end)
+if not okp or not res then
+  -- Fallback for builds without SetProperties: one key at a time through the older SetProperty.
+  res = true
+  for k, v in pairs(props) do
+    local ok1, r1 = pcall(function() return it:SetProperty(k, v) end)
+    if not ok1 or not r1 then res = false; failed[#failed + 1] = "property " .. k end
+  end
+end
+local after = {}
+local okg, all = pcall(function() return it:GetProperties() end)
+for k, _ in pairs(props) do
+  if okg and type(all) == "table" then after[k] = all[k] else
+    local ok2, v2 = pcall(function() return it:GetProperty(k) end)
+    if ok2 then after[k] = v2 end
+  end
+end
+applied.properties = after`);
+  }
+  if (u.name !== undefined) steps.push(`if it:SetName(${luaString(u.name)}) then applied.name = it:GetName() else failed[#failed + 1] = "name" end`);
+  if (u.clip_color !== undefined) {
+    steps.push(u.clip_color === 'None'
+      ? `if it:ClearClipColor() then applied.clip_color = "" else failed[#failed + 1] = "clip_color" end`
+      : `if it:SetClipColor(${luaString(u.clip_color)}) then applied.clip_color = it:GetClipColor() else failed[#failed + 1] = "clip_color" end`);
+  }
+  if (u.enabled !== undefined) steps.push(`if it:SetClipEnabled(${luaBool(u.enabled)}) then applied.enabled = it:GetClipEnabled() else failed[#failed + 1] = "enabled" end`);
+  if (u.fade_in !== undefined || u.fade_out !== undefined) {
+    const f: string[] = [];
+    if (u.fade_in !== undefined) f.push(`FadeIn = ${luaInt(u.fade_in)}`);
+    if (u.fade_out !== undefined) f.push(`FadeOut = ${luaInt(u.fade_out)}`);
+    steps.push(`local okf, rf = pcall(function() return it:SetFades({ ${f.join(', ')} }) end)
+if okf and rf then
+  local okg2, fades = pcall(function() return it:GetFades() end)
+  applied.fades = okg2 and fades or true
+else failed[#failed + 1] = "fades" end`);
+  }
+  return `${PRELUDE}${NEED_TIMELINE}${FIND_ITEMS}local item_id = ${luaString(itemId)}
+local found, missing = find_items({ item_id })
+if #missing > 0 then return { ok = false, error = "no item with unique id " .. item_id .. " on the current timeline; use get_timeline_items for ids" } end
+local it = found[item_id]
+local applied, failed = {}, {}
+${steps.join('\n')}
+if #failed > 0 then return { ok = false, error = "Resolve rejected: " .. table.concat(failed, ", "), item_id = item_id, applied = applied, failed = failed } end
+return { ok = true, timeline = tl:GetName(), item_id = item_id, item_name = it:GetName(), applied = applied }
+`;
+}
+
+export function deleteItemsSnippet(itemIds: readonly string[], ripple: boolean): string {
+  return `${PRELUDE}${NEED_TIMELINE}${FIND_ITEMS}local ids = ${luaStringList(itemIds)}
+local found, missing = find_items(ids)
+if #missing > 0 then return { ok = false, error = "no item with these unique id(s) on the current timeline; nothing was deleted", missing_item_ids = missing } end
+local list, names = {}, {}
+for i = 1, #ids do list[#list + 1] = found[ids[i]]; names[#names + 1] = found[ids[i]]:GetName() end
+if not tl:DeleteClips(list, ${luaBool(ripple)}) then return { ok = false, error = "DeleteClips returned false" } end
+return { ok = true, timeline = tl:GetName(), deleted = #list, deleted_names = names, ripple = ${luaBool(ripple)}, timeline_end_frame = tl:GetEndFrame() }
+`;
+}
+
+export function saveProjectSnippet(): string {
+  return `${PRELUDE}if not pm:SaveProject() then return { ok = false, error = "SaveProject returned false" } end
+return { ok = true, name = project:GetName(), unique_id = project:GetUniqueId() }
+`;
+}
+
 /** Every snippet with representative arguments, for the syntax-check test. */
 export function allSnippetSamples(): Record<string, string> {
   return {
@@ -406,5 +719,14 @@ export function allSnippetSamples(): Record<string, string> {
     render: renderSnippet('H.264 Master', '/Users/x/out dir', 'file "name"'),
     renderNoPreset: renderSnippet(undefined, '/tmp', 'f'),
     renderStatus: renderStatusSnippet('abc-123'),
+    importMedia: importMediaSnippet(['/Users/x/a "b".mov', '/Users/x/c]]d.wav'], ['Footage', 'Day 1'], true),
+    importMediaRoot: importMediaSnippet(['/tmp/a.mov'], [], false),
+    createTimeline: createTimelineSnippet('Cut "1"', ['id-1', 'id-2'], [], false),
+    createTimelineEmpty: createTimelineSnippet('Empty', [], ['Timelines'], true),
+    appendClips: appendClipsSnippet([{ clip_id: 'a' }, { clip_id: 'b', start_frame: 0, end_frame: 48, track_index: 2, record_frame: 100, media: 'video' }]),
+    setItem: setItemSnippet('item-1', { properties: { ZoomX: 1.25, ZoomY: 1.25, Opacity: 80, FlipX: true }, name: 'n "q"', clip_color: 'Teal', enabled: false, fade_in: 12, fade_out: 24 }),
+    setItemClearColor: setItemSnippet('item-2', { clip_color: 'None' }),
+    deleteItems: deleteItemsSnippet(['i1', 'i2'], true),
+    saveProject: saveProjectSnippet(),
   };
 }
