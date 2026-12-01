@@ -16,13 +16,25 @@ file that Claude Desktop runs with its own Node. Version 0.1.0 was the first pub
 added the Windows port blind (no Windows machine): every Windows fact in this file is
 documented-not-measured until the checklist in `docs/windows.md` has been run by a contributor.
 
-`README.md` is the user documentation (install, start and stop, the 15-tool table with the `run_lua`
+`README.md` is the user documentation (install, start and stop, the 21-tool table with the `run_lua`
 guide, the settings and `RLB_*` variables, troubleshooting, security, uninstall, the make targets);
 do not repeat it here. `CONTRIBUTING.md` is the contributor guide (branch flow, the gate, the
 release steps, the developer loop). `SECURITY.md` is the reporting policy; `PRIVACY.md` is the
 privacy policy the extension directory requires (linked by the manifest's `privacy_policies` and
 the README's Privacy Policy section; none of the three ships in the bundle). The planning documents
 were removed before release, so this file and the code comments are the design record.
+
+## Fork notes (pandaboy6621)
+
+- This fork adds six editing tools (`import_media`, `create_timeline`, `append_clips`,
+  `set_timeline_item`, `delete_timeline_items`, `save_project`), 21 in total. Their Lua lives at
+  the end of `src/lua.ts` with three shared helpers (`find_bin`, `find_clips`, `find_items`);
+  `record_frame` is relative to the timeline start like markers, and the snippet adds
+  `GetStartFrame()`. `set_timeline_item` calls `SetProperties` under `pcall` and falls back to the
+  deprecated per-key `SetProperty` for builds without it. None of it touches the bridge or the
+  protocol. Not yet measured live on Resolve; check each tool on a scratch project first.
+- Resolve 21.1.2+ free (macOS, community-measured on 21.2.0) no longer starts Scripts-menu Lua,
+  so the bridge cannot run there; the user stays on 21.1.0/21.1.1.
 
 ## Rules
 
@@ -165,7 +177,7 @@ Targets (`Makefile`; the README has the table): `test` = `test-lua` + `test-node
 - `make bundle` = `npm run bundle` (npm puts the pinned `mcpb` on PATH; never `npx`, unreliable on
   npm 11): `mcpb validate`, `pack`, `info`, then `tests/check_bundle.mjs`, which unpacks with
   `mcpb unpack`, checks the exact file list and the size, and probes the unpacked server over stdio
-  (`tools/list` = 15 tools, `resolve_status.platform` = `process.platform`, no lock left) under temp
+  (`tools/list` = 21 tools, `resolve_status.platform` = `process.platform`, no lock left) under temp
   dirs with the self-install off. Two packs give the same file list but different bytes (zip mtime);
   compare with `zipinfo -1`. `make sign` is optional and self-signed.
 - `make dev-register` merges a `davinci-resolve-lua-mcp-dev` entry into the real config after backing

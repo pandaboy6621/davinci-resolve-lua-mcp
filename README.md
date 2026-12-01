@@ -8,12 +8,18 @@
 
 DaVinci Resolve 21.1 moved Python scripting and the external scripting API to the Studio edition, and Blackmagic's own MCP server ships with Studio only. One door is still open on the free edition: `Workspace > Scripts` lists and runs Lua files. This project puts a small Lua script there. Launched once per Resolve session, it holds the live `resolve` object and executes Lua on behalf of an MCP server that Claude Desktop runs as an extension.
 
+> [!IMPORTANT]
+> **Resolve 21.1.2 and later (free) cannot run this bridge.** Community measurements on 21.1.2+ and 21.2.0 free for macOS report that `Workspace > Scripts` no longer starts Lua scripts and Console Lua has no file access. Stay on **21.1.0 or 21.1.1** to use it; `resolve_status` reports your build.
+
+> [!NOTE]
+> This is a fork of [saadk408/davinci-resolve-lua-mcp](https://github.com/saadk408/davinci-resolve-lua-mcp) that adds six editing tools (`import_media`, `create_timeline`, `append_clips`, `set_timeline_item`, `delete_timeline_items`, `save_project`). Everything else follows upstream.
+
 > [!NOTE]
 > Nothing here unlocks Studio features: the bridge uses the free edition's own Lua scripting API. Studio 21.1 users already have Blackmagic's native MCP server.
 
 ## Features
 
-- **15 purpose-built tools**: project overview, project and timeline lists, Media Pool clips, timeline items, markers, timeline and project switching, rendering with status polling, and a search over Blackmagic's shipped scripting reference.
+- **21 purpose-built tools**: project overview, project and timeline lists, Media Pool clips, timeline items, markers, timeline and project switching, rendering with status polling, a search over Blackmagic's shipped scripting reference, and (in this fork) editing: importing media, creating timelines, appending and trimming clips, changing transform, crop, opacity, volume, fades and clip colour, deleting items, and saving.
 - **`run_lua` for everything else**: any Lua 5.1 chunk runs inside Resolve with the live `resolve` object and returns JSON, captured `print` output and errors.
 - **One `.mcpb` bundle**: install it in Claude Desktop, and the server copies its two Lua scripts into Resolve's user scripts folder on first launch.
 - **No network**: the server and the script talk through a request file and Fusion's preferences. There are no sockets, no listeners and no telemetry.
@@ -98,6 +104,12 @@ https://github.com/user-attachments/assets/febdf2b9-8e0d-4fbf-8462-0d6ecd98c829
 | `get_render_status` | Status, completion percentage and error of one render job, plus whether Resolve is rendering | `job_id` | read-only |
 | `stop_bridge` | Asks the bridge to exit cleanly; relaunch it from `Workspace > Scripts` afterwards | none | writes |
 | `scripting_api_docs` | Searches Blackmagic's shipped scripting reference (`.pyi` signatures, README sections, CHANGELOG) with file and line; flags deprecated and unsupported calls | `query`; `limit` 1..10 (default 5) | read-only |
+| `import_media` | Imports files or folders into a Media Pool bin and returns the new clips with unique ids; paths are checked before Resolve sees them, and the previously selected bin is restored | `paths` (absolute, 1..200); `bin_path` (default `/`); `create_bins` (default `false`) | writes |
+| `create_timeline` | Creates a timeline, empty or from Media Pool clip ids in order, in a bin, and makes it current | `name` (must be new); `clip_ids` (default none); `bin_path`; `create_bins` | writes |
+| `append_clips` | Appends clips to the current timeline, each optionally trimmed, on a given track, at a record frame from the timeline start, video and/or audio; returns the new item ids | `clips`: 1..200 of `{clip_id, start_frame?, end_frame?, track_index?, record_frame?, media?}` | writes |
+| `set_timeline_item` | Changes one timeline item: Inspector properties (zoom, pan, tilt, rotation, flip, crop, opacity, distortion, audio volume and pan, section switches), name, clip colour, enabled state, fade-in and fade-out | `item_id`; any of `properties`, `name`, `clip_color` (or `None`), `enabled`, `fade_in`, `fade_out` (frames) | writes |
+| `delete_timeline_items` | Removes items from the current timeline by unique id, optionally rippling; the Media Pool clips stay; nothing is deleted if any id is unknown | `item_ids`; `ripple` (default `false`); `confirm` must be `true` | destructive |
+| `save_project` | Saves the open project | none | writes |
 
 Every tool declares its access hints to the client. `delete_markers` refuses without `confirm: true`, and Claude is told to ask you first; `run_lua` takes no confirmation and is flagged destructive so the client can warn. Results are JSON with a matching `structuredContent`; the paginated tools (`list_media_pool_clips`, `get_timeline_items`) report `total`, `offset`, `limit` and `truncated`, and every failure names the next step instead of throwing.
 
@@ -177,6 +189,7 @@ The settings map onto `RLB_SCRIPTS_DIR`, `RLB_AUTO_INSTALL`, `RLB_STATE_DIR`, `R
 
 ## Troubleshooting
 
+- **Nothing happens when I click the script on Resolve 21.1.2 or later.** The free edition no longer starts menu scripts from that build on (community-measured on macOS). Only 21.1.0 and 21.1.1 work; there is no workaround inside this design.
 - **The bridge is missing from `Workspace > Scripts`.** Ask Claude for `resolve_status` and read `bridge_script.outcome`:
   - `installed`, `updated` or `up_to_date`: the file is in the scripts folder. Reopen the menu; Resolve lists a new file without a restart.
   - `skipped_auto_install_off`: the setting is off. Copy `bridge/resolve_mcp_bridge.lua` and `scripts/claude_diag.lua` there yourself.
@@ -288,7 +301,7 @@ Releases: pushing a `vX.Y.Z` tag runs `.github/workflows/release.yml`, which run
 Layout:
 
 - `bridge/resolve_mcp_bridge.lua`: the in-Resolve loop, one dependency-free file under 600 lines.
-- `src/`: the TypeScript server. `server.ts` holds the 15 tools, `lua.ts` every Lua snippet and the one string-escaping helper, `protocol.ts` the request slot and lock, `prefs.ts` the `Fusion.prefs` reader, `bridgeInstall.ts` the self-install.
+- `src/`: the TypeScript server. `server.ts` holds the 21 tools, `lua.ts` every Lua snippet and the one string-escaping helper, `protocol.ts` the request slot and lock, `prefs.ts` the `Fusion.prefs` reader, `bridgeInstall.ts` the self-install.
 - `scripts/claude_diag.lua`: the sandbox diagnostic, also shipped in the bundle.
 - `tests/`: the Node suite; `tests/lua/`: the `fuscript` checks.
 - `docs/`: the Windows measurement checklist (`windows.md`) and the README's screenshots (`images/`).

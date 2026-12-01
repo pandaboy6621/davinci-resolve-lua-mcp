@@ -3,7 +3,7 @@
   "manifest_version": "0.4",
   "name": "davinci-resolve-lua-mcp",
   "display_name": "DaVinci Resolve Lua MCP",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Control the free edition of DaVinci Resolve 21.1 from Claude through a Lua script that runs inside Resolve. macOS and Windows (experimental), no Studio licence, no network.",
   "long_description": "DaVinci Resolve 21.1 removed Python and external scripting from the free edition. This extension talks to Resolve through the one door left: a Lua script launched from Workspace > Scripts inside Resolve, which holds the live `resolve` object and executes Lua on behalf of the server. The server writes request files, the script answers through Fusion preferences; no network is involved. On first run the server copies its two Lua scripts into Resolve's user Utility scripts folder. Then, in Resolve, open a project and run Workspace > Scripts > resolve_mcp_bridge. Windows support is experimental: the paths follow Blackmagic's documented Windows layout (%APPDATA%\\Blackmagic Design\\DaVinci Resolve\\Support\\Fusion\\...) but have not been measured on a Windows machine; macOS is the reference platform. Every path can be overridden in the settings.",
   "author": {
@@ -94,7 +94,13 @@
     { "name": "render_current_timeline", "description": "Queue and start a render of the current timeline into an existing directory, optionally from a named preset; returns the job id." },
     { "name": "get_render_status", "description": "Status, completion percentage and error of one render job, plus whether Resolve is rendering." },
     { "name": "stop_bridge", "description": "Ask the in-Resolve bridge loop to exit cleanly; it must be relaunched from Workspace > Scripts afterwards." },
-    { "name": "scripting_api_docs", "description": "Search Blackmagic's shipped Resolve scripting reference (.pyi signatures, README sections, CHANGELOG) with file and line; flags deprecated and unsupported calls." }
+    { "name": "scripting_api_docs", "description": "Search Blackmagic's shipped Resolve scripting reference (.pyi signatures, README sections, CHANGELOG) with file and line; flags deprecated and unsupported calls." },
+    { "name": "import_media", "description": "Import files or folders into a Media Pool bin, optionally creating bins; returns the new clips with unique ids." },
+    { "name": "create_timeline", "description": "Create a new timeline, empty or from Media Pool clip ids, in a bin; makes it current." },
+    { "name": "append_clips", "description": "Append Media Pool clips to the current timeline with source in/out, track, record frame and video/audio choice." },
+    { "name": "set_timeline_item", "description": "Change one timeline item: transform, crop, opacity, volume, pan, fades, name, clip colour and enabled state." },
+    { "name": "delete_timeline_items", "description": "Remove timeline items by unique id, optionally rippling; requires confirm=true." },
+    { "name": "save_project", "description": "Save the open project in Resolve." }
   ],
   "tools_generated": false,
   "privacy_policies": ["https://github.com/saadk408/davinci-resolve-lua-mcp/blob/main/PRIVACY.md"]

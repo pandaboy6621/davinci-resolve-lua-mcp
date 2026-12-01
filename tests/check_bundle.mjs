@@ -1,5 +1,5 @@
 // Gate for the packed bundle, on macOS and Windows alike: the archive holds exactly the shipped
-// files, stays under 2 MB, and the unpacked copy answers tools/list with the 15 tools and
+// files, stays under 2 MB, and the unpacked copy answers tools/list with the 21 tools and
 // resolve_status with this platform over stdio (under temp dirs, with the self-install off, so
 // nothing outside the temp dir is touched). The unpack goes through the pinned mcpb CLI's own
 // `unpack` (never npx), so the gate needs no zipinfo, unzip, stat or mktemp.
@@ -14,7 +14,7 @@ import { fileURLToPath } from 'node:url';
 const REQUIRED = ['manifest.json', 'package.json', 'server/index.js', 'bridge/resolve_mcp_bridge.lua', 'scripts/claude_diag.lua', 'icon.png'];
 const OPTIONAL = ['README.md', 'LICENSE'];
 const SIZE_LIMIT = 2 * 1024 * 1024;
-const TOOL_COUNT = 15;
+const TOOL_COUNT = 21;
 const PROBE_TIMEOUT_MS = 30_000;
 
 const bundle = path.resolve(process.argv[2] ?? 'dist/davinci-resolve-lua-mcp.mcpb');

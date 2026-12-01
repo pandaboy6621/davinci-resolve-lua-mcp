@@ -1,4 +1,4 @@
-// The 15 tools through an in-memory MCP client: metadata, result shapes, error mapping and the
+// The 21 tools through an in-memory MCP client: metadata, result shapes, error mapping and the
 // Lua each tool sends (captured by a recording Bridge stub), plus a few end-to-end cases through
 // the real BridgeClient and the fake bridge.
 import { test } from 'node:test';
@@ -87,7 +87,7 @@ function text(r: { content: unknown }): string {
   return first?.text ?? '';
 }
 
-test('tools/list: exactly the 15 tools, each with title, hints and openWorldHint false; instructions present', async () => {
+test('tools/list: exactly the 21 tools, each with title, hints and openWorldHint false; instructions present', async () => {
   const r = await rig();
   try {
     const { tools } = await r.client.listTools();
@@ -108,8 +108,8 @@ test('tools/list: exactly the 15 tools, each with title, hints and openWorldHint
       assert.equal(byName[n]?.readOnlyHint, true, `${n} read-only`);
       assert.equal(byName[n]?.destructiveHint, false);
     }
-    for (const n of ['run_lua', 'delete_markers']) assert.equal(byName[n]?.destructiveHint, true, `${n} destructive`);
-    for (const n of ['add_marker', 'set_current_timeline', 'open_project', 'render_current_timeline', 'stop_bridge']) {
+    for (const n of ['run_lua', 'delete_markers', 'delete_timeline_items']) assert.equal(byName[n]?.destructiveHint, true, `${n} destructive`);
+    for (const n of ['add_marker', 'set_current_timeline', 'open_project', 'render_current_timeline', 'stop_bridge', 'import_media', 'create_timeline', 'append_clips', 'set_timeline_item', 'save_project']) {
       assert.equal(byName[n]?.readOnlyHint, false, `${n} write`);
       assert.equal(byName[n]?.destructiveHint, false, `${n} not destructive`);
     }
@@ -489,6 +489,89 @@ test('onToolError: a non-BridgeError throw reaches it with the tool name, a Brid
     const second = await r.client.callTool({ name: 'list_timelines', arguments: {} });
     assert.equal(second.isError, true, 'a throwing hook does not change the result');
     assert.equal(errors[1]?.[1], 'list_timelines');
+  } finally {
+    await r.close();
+  }
+});
+
+test('editing tools: import_media validates paths before the bridge and sends the bin and paths', async () => {
+  const stub = new StubBridge().reply({
+    result: { ok: true, bin_path: '/Footage/Day 1', created_bins: ['/Footage', '/Footage/Day 1'], requested: 1, imported: 1, clips: [{ name: 'a.mov', unique_id: 'c1' }] },
+  });
+  const r = await rig(stub);
+  try {
+    const media = path.join(r.dirs.root, 'a "b".mov');
+    await fsp.writeFile(media, 'x');
+    const missing = await r.client.callTool({ name: 'import_media', arguments: { paths: [media, path.join(r.dirs.root, 'nope.mov'), 'relative.mov'] } });
+    assert.equal(missing.isError, true);
+    assert.equal((structured(missing)['problems'] as string[]).length, 2);
+    assert.equal(stub.calls.length, 0, 'bad paths never reach the bridge');
+    const emptySeg = await r.client.callTool({ name: 'import_media', arguments: { paths: [media], bin_path: '/a//b' } });
+    assert.equal(emptySeg.isError, true);
+    const res = structured(await r.client.callTool({ name: 'import_media', arguments: { paths: [media], bin_path: '/Footage/Day 1', create_bins: true } }));
+    assert.equal(res['imported'], 1);
+    assert.deepEqual(res['created_bins'], ['/Footage', '/Footage/Day 1']);
+    const code = stub.lastCode();
+    assert.ok(code.includes(`local paths = { ${luaString(media)} }`), 'path is embedded through luaString');
+    assert.match(code, /find_bin\(\{ "Footage", "Day 1" \}, true\)/);
+    assert.match(code, /mp:ImportMedia\(infos\)/);
+    assert.match(code, /mp:SetCurrentFolder\(prev\)/, 'the previous bin is restored');
+  } finally {
+    await r.close();
+  }
+});
+
+test('editing tools: create_timeline, append_clips, set_timeline_item, delete_timeline_items, save_project', async () => {
+  const stub = new StubBridge().reply(
+    { result: { ok: true, name: 'Cut 1', unique_id: 't9', bin_path: '/', created_bins: {}, start_frame: 86400, end_frame: 86500 } },
+    { result: { ok: true, timeline: 'Cut 1', requested: 2, appended: 2, items: [{ unique_id: 'i1' }, { unique_id: 'i2' }] } },
+    { result: { ok: false, error: 'Resolve rejected: fades', applied: { properties: { ZoomX: 1.5 } }, failed: ['fades'] } },
+    { result: { ok: true, timeline: 'Cut 1', item_id: 'i1', applied: { properties: { ZoomX: 1.5 }, clip_color: 'Teal' } } },
+    { result: { ok: true, timeline: 'Cut 1', deleted: 1, deleted_names: ['a.mov'], ripple: true } },
+    { result: { ok: true, name: 'Memorial' } },
+  );
+  const r = await rig(stub);
+  try {
+    const tl = structured(await r.client.callTool({ name: 'create_timeline', arguments: { name: 'Cut 1', clip_ids: ['c1', 'c2'] } }));
+    assert.equal(tl['unique_id'], 't9');
+    assert.deepEqual(tl['created_bins'], [], 'an empty Lua table becomes an empty list');
+    assert.match(stub.lastCode(), /local clip_ids = \{ "c1", "c2" \}/);
+    assert.match(stub.lastCode(), /CreateTimelineFromClips\(name, infos\)/);
+
+    const backwards = await r.client.callTool({ name: 'append_clips', arguments: { clips: [{ clip_id: 'c1', start_frame: 50, end_frame: 10 }] } });
+    assert.equal(backwards.isError, true);
+    assert.match(text(backwards), /end_frame is before start_frame/);
+    const appended = structured(await r.client.callTool({ name: 'append_clips', arguments: { clips: [{ clip_id: 'c1' }, { clip_id: 'c2', start_frame: 0, end_frame: 47, track_index: 2, record_frame: 24, media: 'audio' }] } }));
+    assert.equal(appended['appended'], 2);
+    const code = stub.lastCode();
+    assert.match(code, /\{ id = "c2", startFrame = 0, endFrame = 47, trackIndex = 2, recordFrame = 24, mediaType = 2 \}/);
+    assert.match(code, /info\.recordFrame = base \+ e\.recordFrame/, 'record frames are offset by the timeline start');
+
+    const nothing = await r.client.callTool({ name: 'set_timeline_item', arguments: { item_id: 'i1' } });
+    assert.equal(nothing.isError, true);
+    const unknownProp = await r.client.callTool({ name: 'set_timeline_item', arguments: { item_id: 'i1', properties: { Bogus: 1 } } });
+    assert.equal(unknownProp.isError, true, 'properties is a closed set');
+    const partial = await r.client.callTool({ name: 'set_timeline_item', arguments: { item_id: 'i1', properties: { ZoomX: 1.5 }, fade_in: 12 } });
+    assert.equal(partial.isError, true);
+    assert.deepEqual(structured(partial)['failed'], ['fades']);
+    const set = structured(await r.client.callTool({ name: 'set_timeline_item', arguments: { item_id: 'i1', properties: { ZoomX: 1.5, FlipX: true }, clip_color: 'Teal' } }));
+    assert.equal((set['applied'] as Record<string, unknown>)['clip_color'], 'Teal');
+    assert.match(stub.lastCode(), /ZoomX = 1\.5,/);
+    assert.match(stub.lastCode(), /FlipX = true,/);
+    assert.match(stub.lastCode(), /it:SetClipColor\("Teal"\)/);
+
+    const callsBefore = stub.calls.length;
+    const refused = await r.client.callTool({ name: 'delete_timeline_items', arguments: { item_ids: ['i1'] } });
+    assert.equal(refused.isError, true);
+    assert.match(text(refused), /confirm=true/);
+    assert.equal(stub.calls.length, callsBefore, 'refusal never reaches the bridge');
+    const del = structured(await r.client.callTool({ name: 'delete_timeline_items', arguments: { item_ids: ['i1'], ripple: true, confirm: true } }));
+    assert.equal(del['deleted'], 1);
+    assert.match(stub.lastCode(), /tl:DeleteClips\(list, true\)/);
+
+    const saved = structured(await r.client.callTool({ name: 'save_project', arguments: {} }));
+    assert.equal(saved['name'], 'Memorial');
+    assert.match(stub.lastCode(), /pm:SaveProject\(\)/);
   } finally {
     await r.close();
   }
